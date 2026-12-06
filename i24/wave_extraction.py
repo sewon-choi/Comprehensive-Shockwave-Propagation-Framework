@@ -19,6 +19,12 @@ Differences from the notebook, all deliberate:
   * The boundary box uses margin_t on the time axis (the notebook used margin_x;
     both are 25 so the notebook's output is unchanged).
   * No plotting.
+  * Optional `min_decel` (default 0 = notebook behaviour): slowdown points weaker than this are ignored.
+    The notebook accepts every negative local minimum of the smoothed acceleration, however small, so
+    measurement noise alone produces slowdown points.
+  * Optional `edge_s` and `skip_filled` (default off = notebook behaviour), for fragmented tracking data:
+    no slowdown points at the very ends of a trajectory piece (where the smoothed acceleration is an edge
+    artefact) or on samples that the stitcher interpolated across a gap.
 """
 from __future__ import annotations
 
@@ -28,7 +34,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
-from scipy.ndimage import gaussian_filter1d
+from scipy.ndimage import gaussian_filter1d, maximum_filter1d
 from scipy.signal import argrelextrema
 from shapely.geometry import LineString, box
 
@@ -49,6 +55,9 @@ class ExtractionParams:
     min_veh_len: int = 20        # vehicles with fewer rows in the lane are skipped
     min_seg_len: int = 50        # continuous segments shorter than this are skipped
     path_smooth_wd: int = 50     # moving-window width for smoothing paths between event nodes
+    min_decel: float = 0.0       # extension: slowdown points need smoothed deceleration >= this [m/s2]
+    edge_s: float = 0.0          # extension: no slowdown points within this time of a trajectory piece's ends [s]
+    skip_filled: bool = False    # extension: no slowdown points on samples interpolated by the stitcher
 
     def to_dict(self):
         return asdict(self)
@@ -108,6 +117,8 @@ class _ConnectionIndex:
 def find_slowdowns(lane_data: pd.DataFrame, spd_thresh: float, p: ExtractionParams):
     ts, xs, vs, accs, ids = [], [], [], [], []
     gap = p.dt * 1.1
+    e_steps = int(round(p.edge_s / p.dt))
+    use_filled = bool(p.skip_filled)
     for vid, veh in lane_data.groupby("ID", sort=False):
         if len(veh) < p.min_veh_len:
             continue
@@ -115,7 +126,9 @@ def find_slowdowns(lane_data: pd.DataFrame, spd_thresh: float, p: ExtractionPara
         x = veh["dist_cntr"].to_numpy()
         spd = veh["speed-kf"].to_numpy()
         split_idxs = np.where(np.diff(times) > gap)[0] + 1
-        for t_s, x_s, v_s in zip(np.split(times, split_idxs), np.split(x, split_idxs), np.split(spd, split_idxs)):
+        filled = veh["filled"].to_numpy() if (use_filled and "filled" in veh.columns) else np.zeros(len(times), np.int8)
+        for t_s, x_s, v_s, f_s in zip(np.split(times, split_idxs), np.split(x, split_idxs),
+                                      np.split(spd, split_idxs), np.split(filled, split_idxs)):
             if len(x_s) < p.min_seg_len:
                 continue
             sm_accs = gaussian_filter1d(np.gradient(v_s) / p.dt, sigma=p.sm_wd)
@@ -124,6 +137,13 @@ def find_slowdowns(lane_data: pd.DataFrame, spd_thresh: float, p: ExtractionPara
                 local_min = np.where(sm_accs == sm_accs.min())[0]
             sel = np.intersect1d(local_min, np.where(sm_accs < 0)[0])
             sel = np.intersect1d(sel, np.where(v_s < spd_thresh)[0])
+            if p.min_decel > 0:   # not in the notebook: drop noise-level slowdowns
+                sel = sel[sm_accs[sel] <= -p.min_decel]
+            if e_steps > 0:       # not in the notebook: the ends of a piece are smoothing artefacts
+                sel = sel[(sel >= e_steps) & (sel < len(v_s) - e_steps)]
+            if use_filled and f_s.any():
+                near = maximum_filter1d(f_s, size=11, mode="nearest")   # within 0.5 s of an interpolated sample
+                sel = sel[near[sel] == 0]
             ts.append(t_s[sel]); xs.append(x_s[sel]); vs.append(v_s[sel]); accs.append(sm_accs[sel])
             ids.append(np.full(len(sel), vid, dtype=object))
     if not ts:
@@ -460,6 +480,59 @@ def classify_nodes(num_in, num_out, bounds, p: ExtractionParams, tol: float = 0.
     return pd.DataFrame(rows)
 
 
+def branch_sizes(nxt, last, cap: int = 60):
+    """How substantial are the branches at splitting and merging nodes?
+
+    For a node with several outgoing segments, the size of a branch is the number of nodes reachable
+    through that segment (capped). Returns {node: (b2_out, b2_in)}: the size of the second-largest
+    outgoing branch and of the second-largest incoming branch (0 if the node has fewer than two).
+    A split whose second branch dies after a few vehicles is weak evidence of a wave that really divides.
+    """
+    def reach(start, graph):
+        seen = {start}
+        stack = [start]
+        while stack and len(seen) < cap:
+            u = stack.pop()
+            for v in graph.get(u, ()):
+                if v not in seen:
+                    seen.add(v); stack.append(v)
+        return len(seen)
+
+    out = {}
+    for node in set(nxt) | set(last):
+        b_out = b_in = 0
+        ch = nxt.get(node, ())
+        if len(ch) > 1:
+            b_out = sorted((reach(c, nxt) for c in ch), reverse=True)[1]
+        pa = last.get(node, ())
+        if len(pa) > 1:
+            b_in = sorted((reach(c, last) for c in pa), reverse=True)[1]
+        out[node] = (b_out, b_in)
+    return out
+
+
+def annotate_nodes(nodes: pd.DataFrame, info: dict) -> pd.DataFrame:
+    """Add speed [m/s], smoothed acceleration [m/s2] and vehicle ID of the slowdown point behind each node.
+
+    Nodes that were clipped to the boundary box are not slowdown points and get NaN / "".
+    """
+    keys = list(zip(nodes["t"].to_numpy().tolist(), nodes["x"].to_numpy().tolist()))
+    nodes["v"] = [float(info["v"].get(k, np.nan)) for k in keys]
+    nodes["acc"] = [float(info["acc"].get(k, np.nan)) for k in keys]
+    nodes["veh_id"] = [str(info["id"].get(k, "")) for k in keys]
+    return nodes
+
+
+def slowdown_info(lane_data: pd.DataFrame, spd_thresh: float, p: ExtractionParams) -> dict:
+    """The slowdown dictionaries of extract_lane without running the connection steps."""
+    lm_t, lm_x, lm_v, lm_a, lm_id = find_slowdowns(lane_data, spd_thresh, p)
+    info = {"v": {}, "id": {}, "acc": {}}
+    for i in range(len(lm_t)):
+        key = (float(lm_t[i]), float(lm_x[i]))
+        info["v"][key] = lm_v[i]; info["id"][key] = lm_id[i]; info["acc"][key] = lm_a[i]
+    return info
+
+
 def extract_all_lanes(df: pd.DataFrame, bounds, p: ExtractionParams, spd_thresh: Optional[float] = None,
                       lanes=None):
     """Run the extraction on every lane of a window. Returns a dict of results."""
@@ -487,6 +560,11 @@ def extract_all_lanes(df: pd.DataFrame, bounds, p: ExtractionParams, spd_thresh:
         res["smoothed"][lane] = sm
         nodes = classify_nodes(num_in, num_out, bounds, p)
         if len(nodes):
+            nodes = annotate_nodes(nodes, info)
+            bs = branch_sizes(nxt, last)
+            keys = list(zip(nodes["t"].to_numpy().tolist(), nodes["x"].to_numpy().tolist()))
+            nodes["b2_out"] = [bs.get(k, (0, 0))[0] for k in keys]
+            nodes["b2_in"] = [bs.get(k, (0, 0))[1] for k in keys]
             nodes.insert(0, "lane", lane)
             res["nodes"].append(nodes)
     res["nodes"] = pd.concat(res["nodes"], ignore_index=True) if res["nodes"] else pd.DataFrame()
