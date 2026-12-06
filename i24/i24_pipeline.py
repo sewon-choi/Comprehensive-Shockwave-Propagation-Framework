@@ -9,6 +9,8 @@ Subcommands (run in this order):
            an event-node table plus the notebook's .npy outputs.
   label    Turn the event-node table into labels per (detector, minute) cell so they can be
            joined with the 60 s virtual-detector cache used in the PI-MDN-VAE experiments.
+  export   Write compact files for analysis: virtual loop aggregates (flow, occupancy, Edie k/q/u),
+           a coarse speed field, trajectory-fragment table, segments and annotated nodes.
 
 Example (Windows, one day):
   python i24\\i24_pipeline.py inspect D:\\2026-1\\I24\\11-30-2022-df.pkl
@@ -29,6 +31,8 @@ from scipy.ndimage import gaussian_filter1d, median_filter
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from wave_extraction import ExtractionParams, extract_all_lanes  # noqa: E402
+from export_tools import cmd_export, get_detectors  # noqa: E402
+from stitch import StitchParams, stitch_grid  # noqa: E402
 
 FT_TO_M = 0.3048
 REPO_COLS = ["ID", "time", "dist_cntr", "speed-kf", "lane-kf", "leader_id", "follower_id"]
@@ -44,6 +48,13 @@ def load_day(path):
     if isinstance(obj, (list, tuple)) and obj and isinstance(obj[0], dict):
         return pd.DataFrame(obj)
     raise TypeError(f"Unsupported pickle content: {type(obj)}")
+
+
+def norm_id(v) -> str:
+    """Trajectory ID as a short string (I-24 MOTION stores {'$oid': '<24 hex>'})."""
+    if isinstance(v, dict) and "$oid" in v:
+        return str(v["$oid"])
+    return str(v)
 
 
 def is_wide(df, t_col):
@@ -84,17 +95,32 @@ def kmeans_1d(values, k, iters=100, seed=0):
     return np.sort(c)
 
 
+def lane_centres_from_peaks(values, min_rel_height=0.2, bin_ft=0.5, sigma_ft=1.0, min_sep_ft=8.0):
+    """Lane centres = peaks of the lateral-position histogram.
+
+    Peaks lower than min_rel_height x the highest peak (ramps, auxiliary lanes, noise) are ignored,
+    so only the through lanes are kept.
+    """
+    from scipy.signal import find_peaks
+    lo, hi = np.percentile(values, [0.5, 99.5])
+    edges = np.arange(np.floor(lo) - 3.0, np.ceil(hi) + 3.0 + bin_ft, bin_ft)
+    h, _ = np.histogram(values, bins=edges)
+    hs = gaussian_filter1d(h.astype(float), sigma_ft / bin_ft)
+    idx, _ = find_peaks(hs, height=min_rel_height * hs.max(), distance=max(1, int(min_sep_ft / bin_ft)))
+    return np.sort((edges[idx] + edges[idx + 1]) / 2.0)
+
+
 def iter_trajectories(df, a):
     """Yield (id, t[s epoch], x[ft], y[ft]) arrays for each trajectory."""
     if is_wide(df, a.t_col):
         for idx, row in df.iterrows():
             vid = row[a.id_col] if a.id_col in df.columns else idx
-            yield (str(vid), np.asarray(row[a.t_col], float), np.asarray(row[a.x_col], float),
+            yield (norm_id(vid), np.asarray(row[a.t_col], float), np.asarray(row[a.x_col], float),
                    np.asarray(row[a.y_col], float))
     else:
         for vid, g in df.groupby(a.id_col, sort=False):
             g = g.sort_values(a.t_col)
-            yield (str(vid), g[a.t_col].to_numpy(float), g[a.x_col].to_numpy(float), g[a.y_col].to_numpy(float))
+            yield (norm_id(vid), g[a.t_col].to_numpy(float), g[a.x_col].to_numpy(float), g[a.y_col].to_numpy(float))
 
 
 def cmd_convert(a):
@@ -107,18 +133,23 @@ def cmd_convert(a):
         print(f"direction {a.direction}: {len(df):,} rows")
     sign = -1.0 if (a.direction is not None and a.direction < 0) else 1.0
 
-    # pass 1: resample to a common 0.1 s grid, collect lateral positions for lane centres
+    # pass 0: clean the raw fragments and, if asked, link fragments of the same vehicle
     dt = a.dt
-    trajs = []
-    y_pool = []
-    rng = np.random.default_rng(0)
+    raw = []
     for vid, t, x, y in iter_trajectories(df, a):
         ok = np.isfinite(t) & np.isfinite(x) & np.isfinite(y)
         t, x, y = t[ok], x[ok], y[ok]
         if len(t) < 3:
             continue
-        o = np.argsort(t)
-        t, x, y = t[o], x[o], y[o]
+        o = np.argsort(t, kind="stable")
+        raw.append((vid, t[o], x[o], y[o]))
+    del df
+
+    # pass 1: resample to a common 0.1 s grid, collect lateral positions for lane centres
+    trajs = []
+    y_pool = []
+    rng = np.random.default_rng(0)
+    for vid, t, x, y in raw:
         k0, k1 = int(np.ceil(t[0] / dt)), int(np.floor(t[-1] / dt))
         if k1 - k0 < 2:
             continue
@@ -141,21 +172,46 @@ def cmd_convert(a):
             y_pool.append(yg[rng.integers(0, len(yg), 50)])
         else:
             y_pool.append(yg)
-    del df
-    y_pool = np.concatenate(y_pool)
-    centres = kmeans_1d(y_pool, a.n_lanes)
-    print(f"{len(trajs):,} trajectories; lane centres (ft): {np.round(centres, 2).tolist()}")
-
+    del raw
     x_all_min = min(tr[2].min() for tr in trajs)
     x_all_max = max(tr[2].max() for tr in trajs)
     x_ref = x_all_max if sign < 0 else x_all_min  # dist_cntr = 0 at the upstream end
+
+    # optional: link fragments of the same vehicle (see stitch.py)
+    stitch_summary = None
+    if a.stitch:
+        sp = StitchParams(dt=dt, max_gap_s=a.stitch_gap_s, passes=a.stitch_passes)
+        print(f"stitching {len(trajs):,} fragments ...")
+        trajs, stitch_summary = stitch_grid(
+            trajs, to_s=lambda x: sign * (x - x_ref) * FT_TO_M, from_s=lambda s_: x_ref + sign * s_ / FT_TO_M,
+            p=sp, eval_cuts=a.stitch_eval, max_wrong=a.stitch_max_wrong)
+        b, c = stitch_summary["duration_s_before_q05_25_50_75_95_99"], stitch_summary["duration_s_after_q05_25_50_75_95_99"]
+        print(f"stitching: {stitch_summary['n_before']:,} fragments -> {stitch_summary['n_after']:,} trajectories; "
+              f"median duration {b[2]:.1f} s -> {c[2]:.1f} s, 95th percentile {b[4]:.1f} s -> {c[4]:.1f} s")
+    y_pool = np.concatenate(y_pool)
+    if a.lane_centres_ft:
+        centres = np.sort(np.array([float(v) for v in a.lane_centres_ft.split(",")]))
+    elif a.lane_mode == "peaks":
+        centres = lane_centres_from_peaks(y_pool)
+    else:
+        centres = kmeans_1d(y_pool, a.n_lanes)
+    # rows farther than max_dev from every lane centre (ramps, auxiliary lanes, shoulder, noise) are dropped;
+    # with k-means lanes (the first version of this script) every row is kept
+    max_dev = a.lane_max_dev_ft
+    if max_dev is None and (a.lane_centres_ft or a.lane_mode == "peaks") and len(centres) > 1:
+        max_dev = 0.6 * float(np.median(np.diff(centres)))
+    print(f"{len(trajs):,} trajectories; lane centres (ft): {np.round(centres, 2).tolist()}; "
+          f"max lateral deviation: {max_dev if max_dev is not None else 'none'}")
+
     k_min = min(tr[1][0] for tr in trajs)
     k_max = max(tr[1][-1] for tr in trajs)
     t_origin = float(np.floor(k_min * dt / 3600.0) * 3600.0)  # whole hour before the first sample
 
     # pass 2: per-vehicle derived columns
     rows = []
-    for vid, kk, xg, yg in trajs:
+    n_all = 0
+    for tr in trajs:
+        vid, kk, xg, yg = tr[:4]
         s = sign * (xg - x_ref) * FT_TO_M
         v = np.gradient(s) / dt
         if a.speed_sigma > 0 and len(v) > 3:
@@ -163,10 +219,19 @@ def cmd_convert(a):
         lane = np.argmin(np.abs(yg[:, None] - centres[None, :]), axis=1)
         if a.lane_filter > 1 and len(lane) > a.lane_filter:
             lane = median_filter(lane, size=a.lane_filter, mode="nearest")
-        rows.append(pd.DataFrame({
+        frame = pd.DataFrame({
             "ID": vid, "k": kk, "dist_cntr": np.round(s, 2), "speed-kf": np.maximum(v, 0.0),
             "lane-kf": lane + 1,
-        }))
+        })
+        if a.stitch:
+            frame["filled"] = np.asarray(tr[4], dtype=np.int8)   # 1 = interpolated across a gap
+        n_all += len(frame)
+        if max_dev is not None:
+            frame = frame[np.abs(yg - centres[lane]) <= max_dev]
+            if len(frame) < 3:
+                continue
+        rows.append(frame)
+    print(f"kept {sum(len(r) for r in rows):,} of {n_all:,} samples after the lateral filter")
     data = pd.concat(rows, ignore_index=True)
     del rows, trajs
     data["time"] = np.round(data["k"] * dt - t_origin, 1)
@@ -180,6 +245,8 @@ def cmd_convert(a):
         "source": str(a.pkl), "direction": a.direction, "sign": sign, "x_ref_ft": float(x_ref),
         "t_origin_epoch": t_origin, "dt": dt, "lane_centres_ft": centres.tolist(),
         "dist_max_m": float(abs(x_all_max - x_all_min) * FT_TO_M), "window_s": win, "pad_s": pad,
+        "stitch": stitch_summary, "lane_mode": "given" if a.lane_centres_ft else a.lane_mode,
+        "lane_max_dev_ft": max_dev,
         "windows": [],
     }
     for ws in starts:
@@ -191,7 +258,7 @@ def cmd_convert(a):
         w["leader_id"] = -1
         w["follower_id"] = -1
         name = f"win_{int(ws):06d}.pkl"
-        w[REPO_COLS].to_pickle(out / name)
+        w[REPO_COLS + (["filled"] if "filled" in w.columns else [])].to_pickle(out / name)
         meta["windows"].append({"file": name, "core_start": float(ws), "core_end": float(ws + win),
                                 "min_t": float(lo), "max_t": float(hi), "rows": int(len(w))})
         print(f"  {name}: {len(w):,} rows")
@@ -207,7 +274,8 @@ def cmd_extract(a):
     d = Path(a.dir)
     meta = json.load(open(d / "meta.json"))
     p = ExtractionParams(speed_pct=a.speed_pct, connect_t=a.connect_t, connect_x=a.connect_x,
-                         num_neis=a.num_neis, min_wave_spd=a.min_wave_spd, sm_wd=a.sm_wd, dt=meta["dt"])
+                         num_neis=a.num_neis, min_wave_spd=a.min_wave_spd, sm_wd=a.sm_wd, dt=meta["dt"],
+                         min_decel=a.min_decel, edge_s=a.edge_s, skip_filled=a.skip_filled)
     # speed threshold from the whole day, as the notebook does for a whole site
     if a.spd_thresh is not None:
         spd_thresh = a.spd_thresh
@@ -220,7 +288,8 @@ def cmd_extract(a):
         spd_thresh = float(np.percentile(np.concatenate(speeds), p.speed_pct))
     print(f"speed threshold ({p.speed_pct:.0f}th pct) = {spd_thresh:.2f} m/s")
 
-    wave_dir = d / "extracted_wave_data"
+    tag = f"_{a.tag}" if a.tag else ""
+    wave_dir = d / f"extracted_wave_data{tag}"
     wave_dir.mkdir(exist_ok=True)
     all_nodes = []
     for w in meta["windows"]:
@@ -247,10 +316,10 @@ def cmd_extract(a):
     if len(nodes):
         nodes["t_epoch"] = nodes["t"] + meta["t_origin_epoch"]
         nodes["x_ft"] = meta["x_ref_ft"] + meta["sign"] * nodes["x"] / FT_TO_M
-    nodes.to_csv(d / "wave_nodes.csv", index=False)
-    with open(d / "extraction_params.json", "w") as f:
+    nodes.to_csv(d / f"wave_nodes{tag}.csv", index=False)
+    with open(d / f"extraction_params{tag}.json", "w") as f:
         json.dump({**p.to_dict(), "spd_thresh": spd_thresh}, f, indent=1)
-    print(f"wrote {len(nodes):,} nodes to {d / 'wave_nodes.csv'}")
+    print(f"wrote {len(nodes):,} nodes to {d / f'wave_nodes{tag}.csv'}")
 
 
 # ----------------------------------------------------------------------------
@@ -259,17 +328,13 @@ def cmd_extract(a):
 def cmd_label(a):
     d = Path(a.dir)
     meta = json.load(open(d / "meta.json"))
-    nodes = pd.read_csv(d / "wave_nodes.csv")
+    tag = f"_{a.tag}" if a.tag else ""
+    nodes = pd.read_csv(d / f"wave_nodes{tag}.csv")
     if not a.keep_censored and len(nodes):
         nodes = nodes[nodes["censored"] == 0]
 
-    if a.cache_csv:
-        cache = pd.read_csv(a.cache_csv)
-        det = cache.groupby("detector_idx")["detector_x_ft"].median().sort_values()
-    else:
-        xs = [float(v) for v in a.detectors_ft.split(",")]
-        det = pd.Series(xs, index=range(len(xs))).sort_values()
-    det_idx, det_x = det.index.to_numpy(), det.to_numpy()
+    det = get_detectors(meta, a.cache_csv, a.detectors_ft, a.n_detectors)
+    det_idx, det_x = det["detector_idx"].to_numpy(), det["dist_m"].to_numpy()
     # each detector covers the stretch between the midpoints to its neighbours
     mids = (det_x[1:] + det_x[:-1]) / 2.0
     edges = np.r_[det_x[0] - (mids[0] - det_x[0]), mids, det_x[-1] + (det_x[-1] - mids[-1])]
@@ -282,8 +347,13 @@ def cmd_label(a):
 
     grid = pd.MultiIndex.from_product([det_idx, bins], names=["detector_idx", "time_bin"]).to_frame(index=False)
     types = ["is_splitting", "is_merging", "is_generation", "is_absorption"]
+    if len(nodes) and "b2_out" in nodes.columns:
+        # sustained events: the second branch carries on for at least --min-branch nodes
+        nodes["is_splitting_sus"] = ((nodes["is_splitting"] == 1) & (nodes["b2_out"] >= a.min_branch)).astype(int)
+        nodes["is_merging_sus"] = ((nodes["is_merging"] == 1) & (nodes["b2_in"] >= a.min_branch)).astype(int)
+        types += ["is_splitting_sus", "is_merging_sus"]
     if len(nodes):
-        cell = np.digitize(nodes["x_ft"].to_numpy(), edges) - 1
+        cell = np.digitize(nodes["x"].to_numpy(), edges) - 1
         ok = (cell >= 0) & (cell < len(det_idx))
         nodes = nodes[ok].copy()
         nodes["detector_idx"] = det_idx[cell[ok]]
@@ -299,19 +369,21 @@ def cmd_label(a):
 
     # forecasting targets: any splitting in the same detector cell within the next H bins (t+1..t+H)
     grid = grid.sort_values(["detector_idx", "time_bin"]).reset_index(drop=True)
-    for H in a.horizons:
-        fut = np.zeros(len(grid), dtype=int)
-        for _, g in grid.groupby("detector_idx"):
-            v = g["n_splitting"].to_numpy()
-            cs = np.r_[0, np.cumsum(v)]
-            n = len(v)
-            i = np.arange(n)
-            hi = np.minimum(n, i + H + 1)
-            fut[g.index] = ((cs[hi] - cs[np.minimum(n, i + 1)]) > 0).astype(int)
-        grid[f"split_next_{H}"] = fut
-    grid["split_now"] = (grid["n_splitting"] > 0).astype(int)
+    kinds = [("n_splitting", "split")] + ([("n_splitting_sus", "split_sus")] if "n_splitting_sus" in grid else [])
+    for col, name in kinds:
+        for H in a.horizons:
+            fut = np.zeros(len(grid), dtype=int)
+            for _, g in grid.groupby("detector_idx"):
+                v = g[col].to_numpy()
+                cs = np.r_[0, np.cumsum(v)]
+                n = len(v)
+                i = np.arange(n)
+                hi = np.minimum(n, i + H + 1)
+                fut[g.index] = ((cs[hi] - cs[np.minimum(n, i + 1)]) > 0).astype(int)
+            grid[f"{name}_next_{H}"] = fut
+        grid[f"{name}_now"] = (grid[col] > 0).astype(int)
     grid["time_bin_start_epoch"] = a.time_bin_origin + grid["time_bin"] * agg
-    grid.to_csv(d / "splitting_labels.csv", index=False)
+    grid.to_csv(d / f"splitting_labels{tag}.csv", index=False)
     print(f"wrote {len(grid):,} cells; split_now base rate {grid['split_now'].mean():.3%}; "
           + ", ".join(f"split_next_{H} {grid[f'split_next_{H}'].mean():.3%}" for H in a.horizons))
 
@@ -330,10 +402,24 @@ def main(argv=None):
     s.add_argument("--x-min-ft", type=float); s.add_argument("--x-max-ft", type=float)
     s.add_argument("--t-start-epoch", type=float, help="keep samples from this epoch time [s]")
     s.add_argument("--t-end-epoch", type=float, help="keep samples before this epoch time [s]")
-    s.add_argument("--n-lanes", type=int, default=4)
+    s.add_argument("--n-lanes", type=int, default=4, help="number of clusters for --lane-mode kmeans")
+    s.add_argument("--lane-mode", choices=["kmeans", "peaks"], default="kmeans",
+                   help="peaks: lane centres from the lateral histogram, minor peaks (ramps) ignored")
+    s.add_argument("--lane-centres-ft", help="comma-separated lane centres [ft]; overrides --lane-mode")
+    s.add_argument("--lane-max-dev-ft", type=float,
+                   help="drop samples farther than this from every lane centre (default 0.6 x lane spacing "
+                        "for peaks / given centres, none for kmeans)")
     s.add_argument("--dt", type=float, default=0.1)
     s.add_argument("--speed-sigma", type=float, default=3.0, help="Gaussian sigma (samples) on speed")
     s.add_argument("--lane-filter", type=int, default=11, help="median filter (samples) on lane index")
+    s.add_argument("--stitch", action="store_true", help="link fragments of the same vehicle first (see stitch.py)")
+    s.add_argument("--stitch-gap-s", type=float, default=4.0, help="longest gap that may be bridged [s]")
+    s.add_argument("--stitch-passes", type=int, default=3)
+    s.add_argument("--stitch-eval", type=int, default=0,
+                   help="cut this many long fragments and report how often the linker restores them")
+    s.add_argument("--stitch-max-wrong", type=float,
+                   help="with --stitch-eval: bridge only gaps up to which the cut test made at most this share "
+                        "of wrong links (e.g. 0.03)")
     s.add_argument("--window-s", type=float, default=600.0)
     s.add_argument("--pad-s", type=float, default=60.0)
     s.set_defaults(fn=cmd_convert)
@@ -348,25 +434,54 @@ def main(argv=None):
     s.add_argument("--min-wave-spd", type=float, default=-20.0)
     s.add_argument("--sm-wd", type=float, default=20.0)
     s.add_argument("--only", nargs="*", help="process only these window files")
+    s.add_argument("--min-decel", type=float, default=0.0,
+                   help="ignore slowdown points with smoothed deceleration below this [m/s2] (0 = as in the notebook)")
+    s.add_argument("--edge-s", type=float, default=0.0,
+                   help="ignore slowdown points within this many seconds of the start / end of a trajectory piece")
+    s.add_argument("--skip-filled", action="store_true",
+                   help="ignore slowdown points on samples that stitching interpolated across a gap")
+    s.add_argument("--tag", help="suffix for the output names, to keep several extraction variants side by side")
     s.set_defaults(fn=cmd_extract)
 
     s = sub.add_parser("label"); s.add_argument("dir")
     s.add_argument("--cache-csv", help="60 s virtual-detector cache CSV (needs detector_idx, detector_x_ft)")
     s.add_argument("--detectors-ft", help="comma-separated detector x positions [ft] if no cache CSV")
+    s.add_argument("--n-detectors", type=int, help="evenly spaced stations along the corridor if neither is given")
     s.add_argument("--agg-s", type=float, default=60.0)
     s.add_argument("--time-bin-origin", type=float, default=0.0,
                    help="epoch seconds where time_bin 0 starts; must match the cache builder")
     s.add_argument("--horizons", type=int, nargs="*", default=[1, 3, 5])
     s.add_argument("--keep-censored", action="store_true")
+    s.add_argument("--min-branch", type=int, default=10,
+                   help="a split / merge counts as sustained when its second branch has at least this many nodes")
+    s.add_argument("--tag", help="read / write the extraction variant with this suffix")
     s.set_defaults(fn=cmd_label)
+
+    s = sub.add_parser("export"); s.add_argument("dir")
+    s.add_argument("--cache-csv"); s.add_argument("--detectors-ft"); s.add_argument("--n-detectors", type=int)
+    s.add_argument("--raw-pkl", help="raw day pickle: adds vehicle lengths (occupancy) and an (x, y) histogram")
+    s.add_argument("--id-col", default="_id"); s.add_argument("--t-col", default="timestamp")
+    s.add_argument("--x-col", default="x_position"); s.add_argument("--y-col", default="y_position")
+    s.add_argument("--agg-s", type=float, default=60.0)
+    s.add_argument("--time-bin-origin", type=float, default=0.0)
+    s.add_argument("--edie-half-m", type=float, default=100.0, help="half length of the Edie region [m]")
+    s.add_argument("--loop-len-m", type=float, default=1.83, help="loop zone length [m] (6 ft)")
+    s.add_argument("--default-len-m", type=float, default=4.9, help="vehicle length when unknown [m]")
+    s.add_argument("--grid-dt", type=float, default=5.0); s.add_argument("--grid-dx", type=float, default=25.0)
+    s.add_argument("--n-samples", type=int, default=2, help="lane-windows exported with full trajectories")
+    s.add_argument("--samples", help="explicit lane-windows to export instead, e.g. win_006600:1,win_006600:2")
+    s.add_argument("--sample-step", type=int, default=5, help="keep every n-th time step in the trajectory samples")
+    s.add_argument("--fragment-ids", action="store_true", help="keep the ID column in fragments.csv.gz")
+    s.add_argument("--tag", help="export the extraction variant with this suffix (into export_<tag>/)")
+    s.set_defaults(fn=cmd_export)
 
     a = ap.parse_args(argv)
     if a.cmd == "convert" and (a.x_min_ft is None) != (a.x_max_ft is None):
         ap.error("--x-min-ft and --x-max-ft go together")
     if a.cmd == "convert" and (a.t_start_epoch is None) != (a.t_end_epoch is None):
         ap.error("--t-start-epoch and --t-end-epoch go together")
-    if a.cmd == "label" and not (a.cache_csv or a.detectors_ft):
-        ap.error("label needs --cache-csv or --detectors-ft")
+    if a.cmd in ("label", "export") and not (a.cache_csv or a.detectors_ft or a.n_detectors):
+        a.n_detectors = 12
     a.fn(a)
 
 
