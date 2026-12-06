@@ -12,6 +12,9 @@ day without the raw trajectories:
   segments.csv.gz         extracted shockwave segments (start node in the window core)
   wave_nodes.csv.gz       event nodes with slowdown speed / acceleration and the time from / to the
                           ends of the vehicle's trajectory
+  joints.csv.gz           stitched data only: one row per gap that the stitcher bridged (trajectory ID, lane,
+                          first / last interpolated time and distance); with the node file and --fragment-ids
+                          this tells how far each event node is from a joint
   traj_sample_*.npz       trajectories of chosen lane-windows (default: those with the most splitting nodes)
   xy_hist.npz             2-D histogram of raw (x, y) positions (only with --raw-pkl)
   summary.json            counts and settings
@@ -133,6 +136,7 @@ def cmd_export(a):
     nt, nx = int(np.ceil((T1 - T0) / gt)), int(np.ceil(length / gx)) + 1
     g_sum = np.zeros(n_lanes * nt * nx); g_cnt = np.zeros(n_lanes * nt * nx)
     frags = []
+    joints = []
     n_rows = 0
 
     for w in wins:
@@ -193,6 +197,17 @@ def cmd_export(a):
             sum_v += np.bincount(flat, weights=vc, minlength=size)
             sum_inv_v += np.bincount(flat, weights=1.0 / np.maximum(vc, 0.5), minlength=size)
 
+        # runs of interpolated samples = gaps bridged by the stitcher (rows are sorted by ID, time)
+        if "filled" in s.columns:
+            fi = np.flatnonzero(s["filled"].to_numpy() > 0)
+            if len(fi):
+                brk = np.r_[True, (codes[fi][1:] != codes[fi][:-1]) | (np.diff(t[fi]) > 1.5 * dt)]
+                ja0 = np.flatnonzero(brk)
+                jb0 = np.r_[ja0[1:], len(fi)] - 1
+                joints.append(pd.DataFrame({
+                    "ID": np.asarray(uniq)[codes[fi[ja0]]], "lane": lane[fi[ja0]] + 1,
+                    "t0": t[fi[ja0]], "t1": t[fi[jb0]], "x0": x[fi[ja0]], "x1": x[fi[jb0]]}))
+
         # per-ID extent inside this window core
         g = pd.DataFrame({"c": codes[core], "t": t[core], "x": x[core]}).groupby("c").agg(
             t_min=("t", "min"), t_max=("t", "max"), x_min=("x", "min"), x_max=("x", "max"), n=("t", "size"))
@@ -251,6 +266,13 @@ def cmd_export(a):
     span = fr.set_index("ID")[["t_min", "t_max"]]
     span = span[~span.index.duplicated()]
     (fr if a.fragment_ids else fr.drop(columns="ID")).to_csv(exp / "fragments.csv.gz", index=False, float_format="%.2f")
+
+    # ---- joints (windows overlap by their padding, so a gap can be seen twice)
+    n_joints = 0
+    if joints:
+        jn = pd.concat(joints, ignore_index=True).drop_duplicates(["ID", "t0"]).reset_index(drop=True)
+        n_joints = len(jn)
+        jn.to_csv(exp / "joints.csv.gz", index=False, float_format="%.2f")
 
     # ---- segments and nodes
     n_seg = 0
@@ -336,7 +358,7 @@ def cmd_export(a):
         "n_core_rows": n_rows, "n_ids": int(len(fr)), "n_detectors": n_det, "agg_s": agg,
         "time_bin_origin": a.time_bin_origin, "edie_region_m": region, "loop_len_m": a.loop_len_m,
         "vehicle_length_source": "raw pickle" if len_by_id is not None else f"default {a.default_len_m} m",
-        "extraction_params": params, "n_segments": n_seg,
+        "extraction_params": params, "n_segments": n_seg, "n_joints_with_gap": n_joints,
         "n_nodes": int(len(nodes)) if nodes is not None else 0,
         "node_types": ({c: int(nodes[c].sum()) for c in
                         ("is_generation", "is_absorption", "is_merging", "is_splitting", "censored")}

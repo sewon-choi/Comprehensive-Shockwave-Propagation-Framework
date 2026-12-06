@@ -471,7 +471,8 @@ def main(argv=None):
     s.add_argument("--n-samples", type=int, default=2, help="lane-windows exported with full trajectories")
     s.add_argument("--samples", help="explicit lane-windows to export instead, e.g. win_006600:1,win_006600:2")
     s.add_argument("--sample-step", type=int, default=5, help="keep every n-th time step in the trajectory samples")
-    s.add_argument("--fragment-ids", action="store_true", help="keep the ID column in fragments.csv.gz")
+    s.add_argument("--fragment-ids", action="store_true",
+                   help="keep trajectory IDs in fragments.csv.gz and vehicle IDs in wave_nodes.csv.gz")
     s.add_argument("--tag", help="export the extraction variant with this suffix (into export_<tag>/)")
     s.set_defaults(fn=cmd_export)
 
